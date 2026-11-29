@@ -1,0 +1,86 @@
+name: Build and Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.6.0-1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+          - name: macos
+            os: macos-latest
+          - name: windows-x64
+            os: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Collect binaries (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist/bin
+          cmake --install build --prefix dist --config Release || true
+          # Fallback: copy any built executables if install rules are missing
+          find build -maxdepth 2 -type f -perm -u+x -name 'mp4*' -exec cp {} dist/bin/ \; || true
+          find build -maxdepth 2 -type f -name '*.a' -exec cp {} dist/ \; || true
+          cd dist && tar -czf ../bento-${{ matrix.name }}.tar.gz .
+
+      - name: Collect binaries (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\bin | Out-Null
+          cmake --install build --prefix dist --config Release
+          Get-ChildItem -Path build -Recurse -Filter *.exe | Copy-Item -Destination dist\bin -Force
+          Compress-Archive -Path dist\* -DestinationPath bento-${{ matrix.name }}.zip -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bento-${{ matrix.name }}
+          path: |
+            bento-${{ matrix.name }}.tar.gz
+            bento-${{ matrix.name }}.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: Bento ${{ inputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: artifacts/*
